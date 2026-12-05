@@ -1,0 +1,82 @@
+name: Windows build
+
+# Every push to main publishes a release; installed tills pick it up when online.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'design/**']
+  workflow_dispatch:
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: 3.41.6
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  release:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - run: flutter pub get
+      # The run number is the build number: it only grows, so tills know what is newer.
+      - run: >
+          flutter build windows --release
+          --build-name=1.0.${{ github.run_number }}
+          --build-number=${{ github.run_number }}
+          --dart-define=BUILD_NUMBER=${{ github.run_number }}
+      - name: Ship the Visual C++ runtime with the app
+        shell: pwsh
+        run: |
+          foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+            Copy-Item "$env:SystemRoot\System32\$dll" build\windows\x64\runner\Release\
+          }
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --version=6.4.3 -y --no-progress }
+          & $iscc "/DAppVersion=1.0.${{ github.run_number }}" installer\setup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sha = (Get-FileHash dist\supermarket-pos-setup.exe -Algorithm SHA256).Hash.ToLower()
+          @{ build = ${{ github.run_number }}; sha256 = $sha } | ConvertTo-Json -Compress |
+            Set-Content -Encoding ascii dist\version.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supermarket-pos-windows
+          path: dist/
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create build-${{ github.run_number }}
+          dist\supermarket-pos-setup.exe dist\version.json
+          --title "1.0.${{ github.run_number }}"
+          --target ${{ github.sha }}
+          --generate-notes --latest
