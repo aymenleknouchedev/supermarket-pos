@@ -41,3 +41,42 @@ String money(num v) {
 }
 
 String kilos(double v) => v.toStringAsFixed(3);
+
+const _tints = {
+  'chicken': 0xFFFFE9BD,
+  'meat': 0xFFFFDCD5,
+  'fish': 0xFFD4E9FB,
+  'carrot': 0xFFD7F0C6,
+  'pepper': 0xFFFFDCD5,
+  'garlic': 0xFFD7F0C6,
+  'apple': 0xFFD7F0C6,
+  'lemon': 0xFFD7F0C6,
+  'watermelon': 0xFFD7F0C6,
+  'grapes': 0xFFD7F0C6,
+  'strawberry': 0xFFFFDCD5,
+  'dates': 0xFFFFE9BD,
+  'yogurt': 0xFFD4E9FB,
+  'butter': 0xFFD4E9FB,
+  'juice': 0xFFFFDCD5,
+  'pasta': 0xFFFFE9BD,
+  'rice': 0xFFFFE9BD,
+  'biscuit': 0xFFFFE9BD,
+  'bread': 0xFFFFE9BD,
+  'croissant': 0xFFFFE9BD,
+  'flat': 0xFFFFE9BD,
+  'semoule': 0xFFFFE9BD,
+  'egg': 0xFFD4E9FB,
+  'milk': 0xFFD4E9FB,
+  'cheese': 0xFFD4E9FB,
+  'water': 0xFFD4E9FB,
+  'potato': 0xFFD7F0C6,
+  'tomato': 0xFFD7F0C6,
+  'onion': 0xFFD7F0C6,
+  'banana': 0xFFD7F0C6,
+  'orange': 0xFFD7F0C6,
+  'olive': 0xFFD7F0C6,
+  'soda': 0xFFFFDCD5,
+};
+
+/// Background behind a product drawing.
+Color tintOf(String art) => Color(_tints[art] ?? 0xFFEADFFA);

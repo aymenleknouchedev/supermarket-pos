@@ -8,9 +8,19 @@ import '../data/models.dart';
 import '../state/pos.dart';
 import '../update/update_gate.dart';
 import '../update/updater.dart';
+import '../devices/receipt.dart';
+import 'analytics.dart';
+import 'count.dart';
 import 'dialogs.dart';
+import 'credit.dart';
+import 'cash.dart';
+import 'forms.dart';
+import 'low_stock.dart';
+import 'pin.dart';
 import 'products.dart';
+import 'settings.dart';
 import 'widgets.dart';
+import '../core/i18n.dart';
 
 class SaleScreen extends StatefulWidget {
   const SaleScreen(this.pos, {super.key, this.updater});
@@ -22,8 +32,8 @@ class SaleScreen extends StatefulWidget {
 }
 
 class _SaleScreenState extends State<SaleScreen> {
-  static const _pageSize = 15;
-  Category tab = pinnedTab;
+  /// Four columns by five rows, one cell kept for "more".
+  static const _pageSize = 19;
   int page = 0;
   final _selectedKey = GlobalKey();
 
@@ -32,17 +42,23 @@ class _SaleScreenState extends State<SaleScreen> {
   @override
   void initState() {
     super.initState();
-    pos.addListener(_showSelected);
-    _showSelected();
+    pos.addListener(_onChange);
+    _onChange();
   }
 
   @override
   void dispose() {
-    pos.removeListener(_showSelected);
+    pos.removeListener(_onChange);
     super.dispose();
   }
 
-  void _showSelected() => WidgetsBinding.instance.addPostFrameCallback((_) {
+  void _onChange() => WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (!mounted) return;
+    final problem = pos.printError;
+    if (problem != null) {
+      pos.printError = null;
+      toast(context, problem, error: true);
+    }
     final c = _selectedKey.currentContext;
     if (c != null) {
       Scrollable.ensureVisible(
@@ -53,22 +69,79 @@ class _SaleScreenState extends State<SaleScreen> {
     }
   });
 
+  /// Puts a product in the bill; when none is left, asks for the new goods first.
   Future<void> _pick(Product p) async {
-    if (!p.byWeight) return pos.add(CartLine.of(p, 1));
-    final kg = await askWeight(context, CartLine.of(p, 0));
-    if (kg != null) pos.add(CartLine.of(p, kg));
+    var product = p;
+    if (pos.soldOut(product)) {
+      pos.sounds.error();
+      final restocked = await restockProduct(context, pos, product);
+      if (restocked == null || !mounted) return;
+      product = restocked;
+    }
+    final left = product.daysLeft(pos.now());
+    if (left != null && left < 0 && mounted) {
+      pos.sounds.error();
+      toast(
+        context,
+        tr(
+          'انتهت صلاحية ${product.name} يوم ${dateText(product.expiry)}',
+          '${product.name} est périmé depuis le ${dateText(product.expiry)}',
+        ),
+        error: true,
+      );
+    }
+    if (product.byWeight) {
+      final kg = await askWeight(context, CartLine.of(product, 0));
+      if (kg == null) return;
+      pos.add(CartLine.of(product, kg));
+    } else {
+      pos.add(CartLine.of(product, 1));
+    }
+    pos.sounds.scanned();
   }
 
   Future<void> _scanned(String code) async {
     if (updateBlocks(pos, widget.updater)) return;
     final p = pos.byBarcode(code);
     if (p != null) return _pick(p);
-    SystemSound.play(SystemSoundType.alert);
-    final create = await confirm(context, 'منتج غير معروف', 'الباركود $code غير مسجّل. هل تضيفه الآن؟', 'إضافة المنتج');
-    if (!create || !mounted) return;
+    pos.sounds.error();
     final saved = await editProduct(context, pos, barcode: code);
-    final added = saved ? pos.byBarcode(code) : null;
-    if (added != null && mounted) await _pick(added);
+    if (saved != null && mounted) await _pick(saved);
+  }
+
+  /// Keyboard: Enter pays (and prints), + and - change the quantity, Delete
+  /// removes the line, arrows choose it, Tab changes customer, F1 to F4 below.
+  void _press(PhysicalKeyboardKey key) {
+    if (updateBlocks(pos, widget.updater)) return;
+    final line = pos.current;
+    if (key == PhysicalKeyboardKey.f1) {
+      _search();
+    } else if (key == PhysicalKeyboardKey.f2) {
+      pos.newCustomer();
+    } else if (key == PhysicalKeyboardKey.f3) {
+      _freePrice();
+    } else if (key == PhysicalKeyboardKey.tab) {
+      if (pos.bills.length > 1) pos.switchTo((pos.active + 1) % pos.bills.length);
+    } else if (line == null) {
+      return;
+    } else if (key == PhysicalKeyboardKey.f4 || key == PhysicalKeyboardKey.numpadMultiply) {
+      _editQty();
+    } else if (key == PhysicalKeyboardKey.delete || key == PhysicalKeyboardKey.backspace) {
+      pos.removeSelected();
+    } else if (key == PhysicalKeyboardKey.arrowUp) {
+      if (pos.selected > 0) pos.select(pos.selected - 1);
+    } else if (key == PhysicalKeyboardKey.arrowDown) {
+      if (pos.selected < pos.cart.length - 1) pos.select(pos.selected + 1);
+    } else if (!line.byWeight && (key == PhysicalKeyboardKey.numpadAdd || key == PhysicalKeyboardKey.equal)) {
+      pos.setQty(line.qty + 1);
+    } else if (!line.byWeight && (key == PhysicalKeyboardKey.numpadSubtract || key == PhysicalKeyboardKey.minus)) {
+      pos.setQty(line.qty - 1);
+    }
+  }
+
+  Future<void> _onCredit() async {
+    final c = await pickCustomer(context, pos, pos.total);
+    if (c != null && mounted) pos.pay(on: c);
   }
 
   Future<void> _search() async {
@@ -77,8 +150,13 @@ class _SaleScreenState extends State<SaleScreen> {
   }
 
   Future<void> _freePrice() async {
-    final price = await askNumber(context, title: 'سعر حر', label: 'الثمن (دج)', action: 'أضف إلى الفاتورة');
-    if (price != null) pos.add(CartLine(name: 'سلعة بسعر حر', price: price, qty: 1));
+    final price = await askNumber(
+      context,
+      title: tr('سعر حر', 'Prix libre'),
+      label: tr('الثمن (دج)', 'Prix (DA)'),
+      action: tr('أضف إلى الفاتورة', 'Ajouter au ticket'),
+    );
+    if (price != null) pos.add(CartLine(name: tr('سلعة بسعر حر', 'Article à prix libre'), price: price, qty: 1));
   }
 
   Future<void> _editQty() async {
@@ -91,13 +169,20 @@ class _SaleScreenState extends State<SaleScreen> {
     final n = await askNumber(
       context,
       title: line.name,
-      label: 'الكمية',
-      action: 'تأكيد الكمية',
+      label: tr('الكمية', 'Quantité'),
+      action: tr('تأكيد الكمية', 'Valider la quantité'),
       unitPrice: line.price,
-      leading: ArtBox(line.art, line.category),
+      leading: ArtBox(line.art),
     );
     if (n != null) pos.setQty(n.toDouble());
   }
+
+  Future<void> _ownerPage(String reason, Widget Function() page) async {
+    if (!await requireOwner(context, pos, reason) || !mounted) return;
+    await Navigator.push<void>(context, MaterialPageRoute(builder: (_) => page()));
+  }
+
+  Future<void> _page(Widget page) => Navigator.push<void>(context, MaterialPageRoute(builder: (_) => page));
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -106,7 +191,12 @@ class _SaleScreenState extends State<SaleScreen> {
       fit: StackFit.expand,
       children: [
         BarcodeListener(
+          home: true,
           onCode: _scanned,
+          onEnter: () {
+            if (!updateBlocks(pos, widget.updater)) pos.pay();
+          },
+          onPress: _press,
           child: ListenableBuilder(
             listenable: pos,
             builder: (context, _) => Row(
@@ -126,30 +216,34 @@ class _SaleScreenState extends State<SaleScreen> {
 
   Widget _dock() {
     Widget item(String label, IconData icon, VoidCallback onTap, {bool on = false, int badge = 0}) => Padding(
-      padding: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.only(bottom: 2),
       child: Tap(
         onTap: onTap,
         child: Stack(
           children: [
             Container(
-              height: 82,
+              height: 53,
               width: double.infinity,
-              decoration: BoxDecoration(color: on ? C.bg : null, borderRadius: BorderRadius.circular(18)),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(icon, size: 30, color: on ? C.ink : C.dockInk),
-                  Text(label, style: ts(14, color: on ? C.ink : C.dockInk)),
-                ],
+              alignment: Alignment.center,
+              decoration: BoxDecoration(color: on ? C.bg : null, borderRadius: BorderRadius.circular(16)),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Column(
+                  children: [
+                    Icon(icon, size: 24, color: on ? C.ink : C.dockInk),
+                    Text(label, style: ts(12.5, color: on ? C.ink : C.dockInk, height: 1.3)),
+                  ],
+                ),
               ),
             ),
             if (badge > 0)
-              Positioned(
-                left: 10,
-                top: 6,
+              PositionedDirectional(
+                end: 8,
+                top: 4,
                 child: Container(
                   constraints: const BoxConstraints(minWidth: 24),
                   height: 24,
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
                   alignment: Alignment.center,
                   decoration: BoxDecoration(color: C.accent, borderRadius: BorderRadius.circular(12)),
                   child: Text('$badge', style: ts(13, color: C.accentInk, height: 1)),
@@ -162,30 +256,43 @@ class _SaleScreenState extends State<SaleScreen> {
     return Container(
       width: 100,
       color: C.dock,
-      padding: const EdgeInsets.fromLTRB(8, 12, 8, 12),
+      padding: const EdgeInsetsDirectional.fromSTEB(8, 8, 8, 6),
       child: Column(
         children: [
-          Container(
-            width: 58,
-            height: 58,
-            margin: const EdgeInsets.only(bottom: 10),
-            decoration: const BoxDecoration(
-              color: C.accent,
-              borderRadius: BorderRadiusDirectional.only(
-                topStart: Radius.circular(20),
-                topEnd: Radius.circular(20),
-                bottomStart: Radius.circular(20),
-                bottomEnd: Radius.circular(4),
-              ),
-            ),
-            child: const Icon(Icons.shopping_bag_outlined, size: 32, color: C.accentInk),
+          item(tr('البيع', 'Vente'), Icons.shopping_cart_outlined, () => setState(() => page = 0), on: true),
+          item(tr('بحث', 'Rechercher'), Icons.search, _search),
+          item(tr('سعر حر', 'Prix libre'), Icons.sell_outlined, _freePrice),
+          item(tr('السلع', 'Produits'), Icons.inventory_2_outlined, () => openProducts(context, pos)),
+          item(
+            tr('النواقص', 'Manquants'),
+            Icons.production_quantity_limits,
+            () => _page(LowStockScreen(pos)),
+            badge: pos.lowStock(pos.number('lowLimit', 10)).length + pos.expiring(pos.number('expiryDays', 7)).length,
           ),
-          item('البيع', Icons.shopping_cart_outlined, () => setState(() => tab = pinnedTab), on: true),
-          item('بحث', Icons.search, _search),
-          item('سعر حر', Icons.sell_outlined, _freePrice),
-          item('المعلّقة', Icons.pause_circle_outline, () => showHeld(context, pos), badge: pos.held.length),
-          item('السلع', Icons.inventory_2_outlined, () => openProducts(context, pos)),
-          item('المزيد', Icons.menu, () => showMore(context, pos, widget.updater)),
+          item(tr('الصندوق', 'Caisse'), Icons.point_of_sale_outlined, () => _page(CashScreen(pos))),
+          item(tr('الكريدي', 'Crédit'), Icons.menu_book_outlined, () => _page(CreditScreen(pos))),
+          item(
+            tr('الجرد', 'Inventaire'),
+            Icons.fact_check_outlined,
+            () => _ownerPage(tr('الجرد للمالك فقط', 'Inventaire : propriétaire seulement'), () => CountScreen(pos)),
+          ),
+          item(
+            tr('التحليلات', 'Statistiques'),
+            Icons.lock_outline,
+            () => _ownerPage(
+              tr('التحليلات للمالك فقط', 'Statistiques : propriétaire seulement'),
+              () => AnalyticsScreen(pos),
+            ),
+          ),
+          item(
+            tr('الإعدادات', 'Réglages'),
+            Icons.settings_outlined,
+            () => _ownerPage(
+              tr('الإعدادات للمالك فقط', 'Réglages : propriétaire seulement'),
+              () => SettingsScreen(pos, updater: widget.updater),
+            ),
+          ),
+          item(tr('المزيد', 'Plus'), Icons.menu, () => showMore(context, pos, widget.updater)),
           const Spacer(),
           _Clock(pos.now),
         ],
@@ -194,23 +301,20 @@ class _SaleScreenState extends State<SaleScreen> {
   }
 
   Widget _main() {
-    final list = tab == pinnedTab
-        ? pos.pinned
-        : [
-            for (final p in pos.products)
-              if (p.category == tab.id) p,
-          ];
+    final list = pos.pinned;
     final pages = list.isEmpty ? 1 : (list.length / _pageSize).ceil();
     final current = page % pages;
     final shown = list.skip(current * _pageSize).take(_pageSize).toList();
     final cells = <Widget>[
       for (final p in shown) _tile(p),
       if (pages > 1)
-        _extraCell(Icons.chevron_left, 'التالي ${current + 1}/$pages', () => setState(() => page = current + 1))
-      else if (tab == pinnedTab)
-        _extraCell(Icons.add, 'تثبيت منتج', () => openProducts(context, pos))
+        _extraCell(
+          Icons.chevron_left,
+          tr('التالي ${current + 1}/$pages', 'Suivant ${current + 1}/$pages'),
+          () => setState(() => page = current + 1),
+        )
       else
-        _extraCell(Icons.add, 'منتج جديد', () => editProduct(context, pos, category: tab.id)),
+        _extraCell(Icons.add, tr('منتج جديد', 'Nouveau produit'), () => editProduct(context, pos)),
     ];
     return Padding(
       padding: const EdgeInsets.all(12),
@@ -218,24 +322,11 @@ class _SaleScreenState extends State<SaleScreen> {
         children: [
           _lastBar(),
           const SizedBox(height: 12),
-          SizedBox(
-            height: 76,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final (i, c) in [pinnedTab, ...categories].indexed) ...[
-                  if (i > 0) const SizedBox(width: 8),
-                  Expanded(child: _aisle(c)),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
           Expanded(
             child: Column(
               children: [
-                for (var r = 0; r < 4; r++) ...[
-                  if (r > 0) const SizedBox(height: 10),
+                for (var r = 0; r < 5; r++) ...[
+                  if (r > 0) const SizedBox(height: 8),
                   Expanded(
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -257,31 +348,6 @@ class _SaleScreenState extends State<SaleScreen> {
             ),
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _aisle(Category c) {
-    final on = c == tab;
-    return Tap(
-      onTap: () => setState(() {
-        tab = c;
-        page = 0;
-      }),
-      child: Container(
-        decoration: cardBox(color: on ? C.brand : C.card, radius: 18),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Text(c.name, maxLines: 1, style: ts(16, color: on ? Colors.white : C.ink)),
-            const SizedBox(height: 3),
-            Container(
-              width: on ? 48 : 28,
-              height: 5,
-              decoration: BoxDecoration(color: on ? C.accent : c.color, borderRadius: BorderRadius.circular(3)),
-            ),
-          ],
-        ),
       ),
     );
   }
@@ -314,7 +380,7 @@ class _SaleScreenState extends State<SaleScreen> {
         fit: StackFit.expand,
         children: [
           Container(
-            padding: const EdgeInsets.fromLTRB(5, 5, 5, 0),
+            padding: const EdgeInsetsDirectional.fromSTEB(5, 5, 5, 0),
             decoration: cardBox(raised: true),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -323,15 +389,12 @@ class _SaleScreenState extends State<SaleScreen> {
                   child: Container(
                     alignment: AlignmentDirectional.centerStart,
                     padding: const EdgeInsetsDirectional.only(start: 8, top: 4, bottom: 4),
-                    decoration: BoxDecoration(
-                      color: categoryOf(p.category).tint,
-                      borderRadius: BorderRadius.circular(15),
-                    ),
+                    decoration: BoxDecoration(color: tintOf(p.art), borderRadius: BorderRadius.circular(15)),
                     child: FittedBox(child: ProductArt(p.art, size: 66)),
                   ),
                 ),
                 SizedBox(
-                  height: 34,
+                  height: 30,
                   child: Center(
                     child: Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: ts(16)),
                   ),
@@ -339,14 +402,14 @@ class _SaleScreenState extends State<SaleScreen> {
               ],
             ),
           ),
-          Positioned(
-            left: 0,
+          PositionedDirectional(
+            end: 0,
             top: 12,
             child: Container(
-              padding: const EdgeInsets.fromLTRB(10, 2, 12, 2),
+              padding: const EdgeInsetsDirectional.fromSTEB(12, 2, 10, 2),
               decoration: const BoxDecoration(
                 color: C.tag,
-                borderRadius: BorderRadius.horizontal(right: Radius.circular(12)),
+                borderRadius: BorderRadiusDirectional.horizontal(start: Radius.circular(12)),
                 boxShadow: [BoxShadow(color: Color(0x1F000000), offset: Offset(2, 2))],
               ),
               child: Column(
@@ -355,14 +418,32 @@ class _SaleScreenState extends State<SaleScreen> {
                     money(p.price),
                     style: ts(21, w: FontWeight.w800, color: C.accentInk, height: 1.25),
                   ),
-                  Text(p.byWeight ? 'دج / كغ' : 'دج', style: ts(11, color: C.accentInk, height: 1.2)),
+                  Text(
+                    p.byWeight ? tr('دج / كغ', 'DA / kg') : tr('دج', 'DA'),
+                    style: ts(11, color: C.accentInk, height: 1.2),
+                  ),
                 ],
               ),
             ),
           ),
+          if (p.stock != null && p.stock! <= 5)
+            PositionedDirectional(
+              start: 10,
+              bottom: 34,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                decoration: BoxDecoration(color: C.red, borderRadius: BorderRadius.circular(8)),
+                child: Text(
+                  p.stock! <= 0
+                      ? tr('نفد', 'Épuisé')
+                      : tr('بقي ${qtyText(p.stock!, p.byWeight)}', 'Reste ${qtyText(p.stock!, p.byWeight)}'),
+                  style: ts(11, color: Colors.white),
+                ),
+              ),
+            ),
           if (inCart > 0)
-            Positioned(
-              right: -5,
+            PositionedDirectional(
+              start: -5,
               top: -6,
               child: Container(
                 constraints: const BoxConstraints(minWidth: 30),
@@ -389,9 +470,14 @@ class _SaleScreenState extends State<SaleScreen> {
     final paid = pos.paid;
     final String title;
     if (l != null) {
-      title = '${l.name}  ${l.byWeight ? '${kilos(l.qty)} كغ' : '× ${money(l.qty)}'}';
+      title = tr(
+        '${l.name}  ${l.byWeight ? '${kilos(l.qty)} كغ' : '× ${money(l.qty)}'}',
+        '${l.name}  ${l.byWeight ? '${kilos(l.qty)} kg' : '× ${money(l.qty)}'}',
+      );
     } else {
-      title = paid != null ? 'تم البيع، امسح منتج الزبون التالي' : 'مرحباً، امسح أول منتج';
+      title = paid != null
+          ? tr('تم البيع، امسح منتج الزبون التالي', 'Vendu, scannez le produit du client suivant')
+          : tr('مرحباً، امسح أول منتج', 'Bonjour, scannez le premier produit');
     }
     return Container(
       height: 96,
@@ -399,7 +485,7 @@ class _SaleScreenState extends State<SaleScreen> {
       decoration: cardBox(radius: 22),
       child: Row(
         children: [
-          if (l != null) ArtBox(l.art, l.category, size: 74) else const SizedBox(width: 8),
+          if (l != null && l.art.isNotEmpty) ArtBox(l.art, size: 74) else const SizedBox(width: 8),
           const SizedBox(width: 14),
           Expanded(
             child: Column(
@@ -407,7 +493,9 @@ class _SaleScreenState extends State<SaleScreen> {
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Text(
-                  l != null ? '▮▯▮▮▯▮  آخر منتج · الماسح جاهز' : '▮▯▮▮▯▮  الماسح جاهز',
+                  l != null
+                      ? tr('▮▯▮▮▯▮  آخر منتج · الماسح جاهز', '▮▯▮▮▯▮  Dernier produit · scanner prêt')
+                      : tr('▮▯▮▮▯▮  الماسح جاهز', '▮▯▮▮▯▮  Scanner prêt'),
                   style: ts(12, color: C.muted),
                 ),
                 Text(
@@ -431,7 +519,7 @@ class _SaleScreenState extends State<SaleScreen> {
                     style: ts(34, w: FontWeight.w800, color: C.card),
                   ),
                   const SizedBox(width: 8),
-                  Text('دج', style: ts(16, color: C.card)),
+                  Text(tr('دج', 'DA'), style: ts(16, color: C.card)),
                 ],
               ),
             ),
@@ -446,62 +534,42 @@ class _SaleScreenState extends State<SaleScreen> {
     return SizedBox(
       width: 440,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 12, 0, 12),
+        padding: const EdgeInsetsDirectional.fromSTEB(0, 12, 12, 12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            _customers(),
             Expanded(
               child: Container(
                 clipBehavior: Clip.antiAlias,
                 decoration: const BoxDecoration(
                   color: C.paper,
-                  borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+                  borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
                   boxShadow: [BoxShadow(color: Color(0x14000000), blurRadius: 6, offset: Offset(0, 2))],
                 ),
                 child: Material(
                   type: MaterialType.transparency,
                   child: paid != null && empty
                       ? _paidSlip(paid)
-                      : Column(
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
-                              child: Row(
-                                children: [
-                                  Text('الفاتورة', style: ts(20, w: FontWeight.w800)),
-                                  const Spacer(),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-                                    decoration: BoxDecoration(
-                                      color: C.paperLine,
-                                      borderRadius: BorderRadius.circular(30),
-                                    ),
-                                    child: Text('عدد الأصناف: ${pos.cart.length}', style: ts(13)),
-                                  ),
-                                ],
+                      : empty
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.qr_code_scanner, size: 64, color: C.line),
+                              Text(
+                                tr(
+                                  'الفاتورة فارغة\nامسح الباركود أو اضغط على منتج',
+                                  'Le ticket est vide\nScannez le code-barres ou touchez un produit',
+                                ),
+                                textAlign: TextAlign.center,
+                                style: ts(17, color: C.muted, height: 1.8),
                               ),
-                            ),
-                            const CustomPaint(size: Size(double.infinity, 2), painter: _Dashes()),
-                            Expanded(
-                              child: empty
-                                  ? Center(
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          const Icon(Icons.qr_code_scanner, size: 64, color: C.line),
-                                          Text(
-                                            'الفاتورة فارغة\nامسح الباركود أو اضغط على منتج',
-                                            textAlign: TextAlign.center,
-                                            style: ts(17, color: C.muted, height: 1.8),
-                                          ),
-                                        ],
-                                      ),
-                                    )
-                                  : SingleChildScrollView(
-                                      child: Column(children: [for (var i = 0; i < pos.cart.length; i++) _line(i)]),
-                                    ),
-                            ),
-                          ],
+                            ],
+                          ),
+                        )
+                      : SingleChildScrollView(
+                          child: Column(children: [for (var i = 0; i < pos.cart.length; i++) _line(i)]),
                         ),
                 ),
               ),
@@ -511,25 +579,45 @@ class _SaleScreenState extends State<SaleScreen> {
             Row(
               children: [
                 Expanded(
-                  child: Btn(label: 'تعليق', icon: Icons.pause, height: 58, size: 17, onTap: empty ? null : pos.hold),
+                  child: Btn(
+                    label: tr('زبون آخر', 'Client'),
+                    icon: Icons.person_add_alt_1,
+                    height: 62,
+                    size: 17,
+                    color: C.brand,
+                    border: C.brand,
+                    fg: Colors.white,
+                    onTap: !empty && pos.bills.length < Pos.maxBills ? pos.newCustomer : null,
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Btn(
-                    label: 'إلغاء الفاتورة',
+                    label: tr('بالدين', 'À crédit'),
+                    icon: Icons.menu_book_outlined,
+                    height: 62,
+                    size: 17,
+                    onTap: empty ? null : _onCredit,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Btn(
+                    label: tr('إلغاء', 'Annuler'),
                     icon: Icons.delete_outline,
                     fg: C.red,
-                    height: 58,
+                    height: 62,
                     size: 17,
-                    onTap: empty
+                    onTap: empty && pos.bills.length == 1
                         ? null
                         : () async {
-                            if (await confirm(
-                              context,
-                              'إلغاء الفاتورة؟',
-                              'ستُمسح كل المنتجات منها.',
-                              'إلغاء الفاتورة',
-                            )) {
+                            if (empty ||
+                                await confirm(
+                                  context,
+                                  tr('إلغاء الفاتورة؟', 'Annuler le ticket ?'),
+                                  tr('ستُمسح كل المنتجات منها.', 'Tous ses produits seront effacés.'),
+                                  tr('إلغاء الفاتورة', 'Annuler le ticket'),
+                                )) {
                               pos.clear();
                             }
                           },
@@ -545,6 +633,51 @@ class _SaleScreenState extends State<SaleScreen> {
     );
   }
 
+  /// One tab per waiting customer, shown once there is more than one.
+  Widget _customers() {
+    if (pos.bills.length == 1) return const SizedBox.shrink();
+    return Container(
+      height: 62,
+      margin: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final (i, b) in pos.bills.indexed) ...[
+            if (i > 0) const SizedBox(width: 6),
+            Expanded(
+              child: Tap(
+                onTap: () => pos.switchTo(i),
+                child: Container(
+                  key: ValueKey('customer ${b.number}'),
+                  decoration: cardBox(color: i == pos.active ? C.dock : C.card, radius: 14),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            tr('زبون ${b.number}', 'Client ${b.number}'),
+                            style: ts(14, color: i == pos.active ? C.dockInk : C.muted),
+                          ),
+                          Text(
+                            money(b.total),
+                            style: ts(18, w: FontWeight.w800, color: i == pos.active ? Colors.white : C.ink),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _paidSlip(Sale sale) => Padding(
     padding: const EdgeInsets.all(20),
     child: Column(
@@ -552,17 +685,27 @@ class _SaleScreenState extends State<SaleScreen> {
       children: [
         const Spacer(),
         const Icon(Icons.check_circle, size: 84, color: C.brand),
-        Text('تم البيع · فاتورة ${sale.number}', textAlign: TextAlign.center, style: ts(20)),
+        Text(
+          sale.customerId == null
+              ? tr('تم البيع · فاتورة ${sale.number}', 'Vendu · ticket ${sale.number}')
+              : tr(
+                  'بالدين على ${pos.customer(sale.customerId)?.name ?? ''} · فاتورة ${sale.number}',
+                  'À crédit pour ${pos.customer(sale.customerId)?.name ?? ''} · ticket ${sale.number}',
+                ),
+          textAlign: TextAlign.center,
+          maxLines: 2,
+          style: ts(20, color: sale.customerId == null ? C.ink : C.red),
+        ),
         const SizedBox(height: 14),
         Container(
           padding: const EdgeInsets.symmetric(vertical: 14),
           decoration: BoxDecoration(color: C.tag, borderRadius: BorderRadius.circular(22)),
           child: Column(
             children: [
-              Text('المجموع', style: ts(18, color: C.accentInk)),
+              Text(tr('المجموع', 'Total'), style: ts(18, color: C.accentInk)),
               FittedBox(
                 child: Text(
-                  '${money(sale.total)} دج',
+                  tr('${money(sale.total)} دج', '${money(sale.total)} DA'),
                   style: ts(66, w: FontWeight.w800, color: C.accentInk),
                 ),
               ),
@@ -570,7 +713,40 @@ class _SaleScreenState extends State<SaleScreen> {
           ),
         ),
         const Spacer(),
-        Btn(label: 'تراجع عن البيع', icon: Icons.undo, height: 68, onTap: pos.undoPay),
+        Row(
+          children: [
+            Expanded(
+              child: Btn(
+                label: tr('طباعة', 'Imprimer'),
+                icon: Icons.print_outlined,
+                height: 68,
+                onTap: () async {
+                  final ok = await pos.printDoc(pos.receiptFor(sale, pos.db.saleLines(sale.id)));
+                  if (!ok && mounted) {
+                    toast(context, pos.printError ?? tr('تعذّرت الطباعة', 'Impression impossible'), error: true);
+                  }
+                },
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Btn(
+                label: tr('تراجع', 'Annuler la vente'),
+                icon: Icons.undo,
+                height: 68,
+                onTap: () async {
+                  if (await requireOwner(
+                    context,
+                    pos,
+                    tr('التراجع عن البيع للمالك فقط', 'Annuler une vente : propriétaire seulement'),
+                  )) {
+                    pos.undoPay();
+                  }
+                },
+              ),
+            ),
+          ],
+        ),
       ],
     ),
   );
@@ -616,7 +792,10 @@ class _SaleScreenState extends State<SaleScreen> {
                       children: [
                         Text(l.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: ts(17)),
                         Text(
-                          '${l.byWeight ? '${kilos(l.qty)} كغ' : money(l.qty)} × ${money(l.price)} دج',
+                          tr(
+                            '${l.byWeight ? '${kilos(l.qty)} كغ' : money(l.qty)} × ${money(l.price)} دج',
+                            '${l.byWeight ? '${kilos(l.qty)} kg' : money(l.qty)} × ${money(l.price)} DA',
+                          ),
                           style: ts(13, w: FontWeight.w500, color: C.muted),
                         ),
                       ],
@@ -629,18 +808,18 @@ class _SaleScreenState extends State<SaleScreen> {
           ),
           if (on)
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+              padding: const EdgeInsetsDirectional.fromSTEB(14, 0, 14, 10),
               child: Row(
                 children: [
                   if (l.byWeight)
                     Expanded(
-                      child: _edit(label: 'تغيير الوزن', onTap: _editQty),
+                      child: _edit(label: tr('تغيير الوزن', 'Changer le poids'), onTap: _editQty),
                     )
                   else ...[
                     _edit(icon: Icons.add, width: 66, onTap: () => pos.setQty(l.qty + 1)),
                     const SizedBox(width: 8),
                     Expanded(
-                      child: _edit(label: 'كتابة الكمية', onTap: _editQty),
+                      child: _edit(label: tr('كتابة الكمية', 'Saisir la quantité'), onTap: _editQty),
                     ),
                     const SizedBox(width: 8),
                     _edit(icon: Icons.remove, width: 66, onTap: () => pos.setQty(l.qty - 1)),
@@ -699,7 +878,7 @@ class _SaleScreenState extends State<SaleScreen> {
               alignment: Alignment.center,
               decoration: BoxDecoration(color: const Color(0x22000000), borderRadius: BorderRadius.circular(18)),
               child: Text(
-                'الدفع',
+                tr('الدفع', 'Payer'),
                 style: ts(30, w: FontWeight.w800, color: C.accentInk),
               ),
             ),
@@ -709,7 +888,7 @@ class _SaleScreenState extends State<SaleScreen> {
                 fit: BoxFit.scaleDown,
                 alignment: AlignmentDirectional.centerEnd,
                 child: Text(
-                  '${money(pos.total)} دج',
+                  tr('${money(pos.total)} دج', '${money(pos.total)} DA'),
                   style: ts(46, w: FontWeight.w800, color: C.accentInk),
                 ),
               ),
@@ -730,9 +909,28 @@ class _Clock extends StatefulWidget {
 }
 
 class _ClockState extends State<_Clock> {
-  static const _days = ['الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت', 'الأحد'];
-  static const _months = [
-    'جانفي', 'فيفري', 'مارس', 'أفريل', 'ماي', 'جوان', 'جويلية', 'أوت', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر', //
+  static List<String> get _days => [
+    tr('الإثنين', 'Lundi'),
+    tr('الثلاثاء', 'Mardi'),
+    tr('الأربعاء', 'Mercredi'),
+    tr('الخميس', 'Jeudi'),
+    tr('الجمعة', 'Vendredi'),
+    tr('السبت', 'Samedi'),
+    tr('الأحد', 'Dimanche'),
+  ];
+  static List<String> get _months => [
+    tr('جانفي', 'janvier'),
+    tr('فيفري', 'février'),
+    tr('مارس', 'mars'),
+    tr('أفريل', 'avril'),
+    tr('ماي', 'mai'),
+    tr('جوان', 'juin'),
+    tr('جويلية', 'juillet'),
+    tr('أوت', 'août'),
+    tr('سبتمبر', 'septembre'),
+    tr('أكتوبر', 'octobre'),
+    tr('نوفمبر', 'novembre'),
+    tr('ديسمبر', 'décembre'), //
   ];
   late final Timer _timer;
 
@@ -765,23 +963,6 @@ class _ClockState extends State<_Clock> {
       ],
     );
   }
-}
-
-class _Dashes extends CustomPainter {
-  const _Dashes();
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final p = Paint()
-      ..color = const Color(0xFFD9D6C9)
-      ..strokeWidth = 2;
-    for (var x = 0.0; x < size.width; x += 10) {
-      canvas.drawLine(Offset(x, 1), Offset(x + 6, 1), p);
-    }
-  }
-
-  @override
-  bool shouldRepaint(_Dashes old) => false;
 }
 
 class _TornEdge extends CustomPainter {

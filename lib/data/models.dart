@@ -1,24 +1,11 @@
-import 'package:flutter/painting.dart';
+import '../core/i18n.dart';
 
-class Category {
-  const Category(this.id, this.name, this.color, this.tint);
-  final String id;
+class Supplier {
+  const Supplier({this.id, required this.name, this.phone = ''});
+  final int? id;
   final String name;
-  final Color color;
-  final Color tint;
+  final String phone;
 }
-
-const pinnedTab = Category('pin', 'المثبّتة', Color(0xFFF4B223), Color(0xFFFFE9BD));
-
-const categories = [
-  Category('bread', 'المخبزة', Color(0xFFD98E32), Color(0xFFFFE9BD)),
-  Category('veg', 'الخضر', Color(0xFF4E9A3B), Color(0xFFD7F0C6)),
-  Category('dairy', 'الألبان', Color(0xFF3D8BD4), Color(0xFFD4E9FB)),
-  Category('drink', 'المشروبات', Color(0xFFE5432F), Color(0xFFFFDCD5)),
-  Category('grocery', 'البقالة', Color(0xFF8B5CC7), Color(0xFFEADFFA)),
-];
-
-Category categoryOf(String id) => categories.firstWhere((c) => c.id == id, orElse: () => categories.last);
 
 class Product {
   const Product({
@@ -26,29 +13,104 @@ class Product {
     required this.name,
     this.barcode,
     required this.price,
-    this.category = 'grocery',
+    this.cost,
+    this.stock,
     this.art = 'box',
     this.byWeight = false,
     this.pinned = false,
     this.pinOrder = 0,
     this.demo = false,
+    this.supplierId,
+    this.expiry,
   });
 
   final int? id;
   final String name;
   final String? barcode;
 
-  /// Whole dinars, per piece or per kilogram when [byWeight].
+  /// Selling price in whole dinars, per piece or per kilogram when [byWeight].
   final int price;
-  final String category;
+
+  /// Purchase price, same unit. Null when unknown.
+  final int? cost;
+
+  /// Pieces or kilograms left. Null when this product's quantity is not tracked.
+  final double? stock;
   final String art;
   final bool byWeight;
+
+  /// Shown on the home screen.
   final bool pinned;
   final int pinOrder;
 
   /// One of the example products created on first run.
   final bool demo;
+  final int? supplierId;
+
+  /// Best-before date of the oldest goods on the shelf, when known.
+  final DateTime? expiry;
+
+  /// Whole days until [expiry]: 0 on the day itself, negative once past.
+  int? daysLeft(DateTime now) {
+    if (expiry == null) return null;
+    final today = DateTime(now.year, now.month, now.day);
+    final end = DateTime(expiry!.year, expiry!.month, expiry!.day);
+    return (end.difference(today).inHours / 24).round();
+  }
+
+  Product withExpiry(DateTime? date) => Product(
+    id: id,
+    name: name,
+    barcode: barcode,
+    price: price,
+    cost: cost,
+    stock: stock,
+    art: art,
+    byWeight: byWeight,
+    pinned: pinned,
+    pinOrder: pinOrder,
+    demo: demo,
+    supplierId: supplierId,
+    expiry: date,
+  );
+
+  /// Only products on the home screen have a drawing; empty otherwise.
+  String get icon => pinned ? art : '';
+
+  Product copyWith({
+    int? price,
+    int? cost,
+    double? stock,
+    String? art,
+    bool? pinned,
+    int? pinOrder,
+    int? supplierId,
+    DateTime? expiry,
+  }) => Product(
+    id: id,
+    name: name,
+    barcode: barcode,
+    price: price ?? this.price,
+    cost: cost ?? this.cost,
+    stock: stock ?? this.stock,
+    art: art ?? this.art,
+    byWeight: byWeight,
+    pinned: pinned ?? this.pinned,
+    pinOrder: pinOrder ?? this.pinOrder,
+    demo: demo,
+    supplierId: supplierId ?? this.supplierId,
+    expiry: expiry ?? this.expiry,
+  );
 }
+
+/// True when saving [next] over [old] needs the owner: workers may add stock but
+/// never lower it, and may not change what an existing product costs or sells for.
+bool needsOwner(Product old, Product next) =>
+    (old.stock != null && (next.stock == null || next.stock! < old.stock!)) ||
+    next.price != old.price ||
+    (old.cost != null && next.cost != old.cost) ||
+    (old.barcode != null && next.barcode != old.barcode) ||
+    next.byWeight != old.byWeight;
 
 class CartLine {
   CartLine({
@@ -58,18 +120,10 @@ class CartLine {
     required this.qty,
     this.byWeight = false,
     this.art = 'box',
-    this.category = 'grocery',
   });
 
-  factory CartLine.of(Product p, double qty) => CartLine(
-    productId: p.id,
-    name: p.name,
-    price: p.price,
-    qty: qty,
-    byWeight: p.byWeight,
-    art: p.art,
-    category: p.category,
-  );
+  factory CartLine.of(Product p, double qty) =>
+      CartLine(productId: p.id, name: p.name, price: p.price, qty: qty, byWeight: p.byWeight, art: p.icon);
 
   factory CartLine.fromJson(Map<String, dynamic> j) => CartLine(
     productId: j['productId'] as int?,
@@ -78,16 +132,14 @@ class CartLine {
     qty: (j['qty'] as num).toDouble(),
     byWeight: j['byWeight'] as bool,
     art: j['art'] as String,
-    category: j['category'] as String,
   );
 
   final int? productId;
   final String name;
-  final int price;
+  int price;
   double qty;
   final bool byWeight;
   final String art;
-  final String category;
 
   int get total => (price * qty).round();
 
@@ -98,23 +150,214 @@ class CartLine {
     'qty': qty,
     'byWeight': byWeight,
     'art': art,
-    'category': category,
+  };
+}
+
+int sumOf(Iterable<CartLine> lines) => lines.fold(0, (s, l) => s + l.total);
+
+/// The bill of one customer. Several can be open at once.
+class Bill {
+  Bill(this.number, [List<CartLine>? lines]) : lines = lines ?? [] {
+    selected = this.lines.length - 1;
+  }
+
+  factory Bill.fromJson(Map<String, dynamic> j) =>
+      Bill(j['n'] as int, [for (final l in j['lines'] as List) CartLine.fromJson(l as Map<String, dynamic>)]);
+
+  final int number;
+  List<CartLine> lines;
+  late int selected;
+
+  int get total => sumOf(lines);
+
+  Map<String, dynamic> toJson() => {
+    'n': number,
+    'lines': [for (final l in lines) l.toJson()],
   };
 }
 
 class Sale {
-  const Sale({required this.id, required this.total, required this.at, this.voided = false});
+  const Sale({required this.id, required this.total, required this.at, this.voided = false, this.customerId});
   final int id;
   final int total;
   final DateTime at;
   final bool voided;
+
+  /// Set when the sale was made on credit.
+  final int? customerId;
   int get number => 1000 + id;
 }
 
-class HeldCart {
-  const HeldCart(this.id, this.at, this.lines);
-  final int id;
+/// Money of one calendar day.
+class DayTotals {
+  DayTotals(this.day);
+  final DateTime day;
+  int count = 0;
+
+  /// Everything sold, on credit or not.
+  int sales = 0;
+
+  /// The part of [sales] sold on credit: not in the drawer.
+  int credit = 0;
+
+  /// Old debts paid back this day.
+  int debtPaid = 0;
+  int profit = 0;
+
+  /// Money from lines with no purchase price, which [profit] leaves out.
+  int uncosted = 0;
+
+  /// Cash put in the drawer in the morning.
+  int morning = 0;
+
+  /// Money taken out of the drawer, by reason.
+  int expenses = 0;
+  int suppliers = 0;
+  int withdrawals = 0;
+
+  /// Cash that came in: sales paid now and debts paid back.
+  int get received => sales - credit + debtPaid;
+  int get paidOut => expenses + suppliers + withdrawals;
+  int get inDrawer => morning + received - paidOut;
+
+  /// Profit once running costs (not supplier payments or withdrawals) are taken off.
+  int get netProfit => profit - expenses;
+}
+
+/// Someone who buys on credit.
+class Customer {
+  const Customer({this.id, required this.name, this.phone = '', this.balance = 0});
+  final int? id;
+  final String name;
+  final String phone;
+
+  /// What they still owe.
+  final int balance;
+}
+
+/// Money going in or out of the drawer outside of a sale.
+class CashMove {
+  const CashMove({
+    this.id,
+    required this.at,
+    required this.kind,
+    required this.amount,
+    this.note = '',
+    this.customerId,
+  });
+  final int? id;
   final DateTime at;
-  final List<CartLine> lines;
-  int get total => lines.fold(0, (s, l) => s + l.total);
+
+  /// One of [moveKinds].
+  final String kind;
+  final int amount;
+  final String note;
+  final int? customerId;
+
+  bool get comesIn => kind == 'debt';
+}
+
+Map<String, String> get moveKinds => {
+  'expense': tr('مصروف', 'Dépense'),
+  'supplier': tr('دفع لمورّد', 'Paiement fournisseur'),
+  'withdraw': tr('سحب من الصندوق', 'Retrait de caisse'),
+  'debt': tr('تسديد دين', 'Paiement de dette'),
+};
+
+/// One line of the owner's log, to the second, to compare with the cameras.
+class AuditEntry {
+  const AuditEntry({required this.at, required this.kind, required this.text, this.amount});
+  final DateTime at;
+
+  /// One of [auditKinds].
+  final String kind;
+  final String text;
+  final int? amount;
+}
+
+Map<String, String> get auditKinds => {
+  'bill': tr('فاتورة مفتوحة', 'Ticket ouvert'),
+  'sale': tr('بيع', 'Vente'),
+  'cash': tr('الصندوق', 'Caisse'),
+  'credit': tr('الدين', 'Crédit'),
+  'stock': tr('السلع', 'Produits'),
+  'owner': tr('المالك', 'Propriétaire'),
+  'app': tr('البرنامج', 'Programme'),
+};
+
+/// One product checked during a stock count.
+class CountItem {
+  const CountItem({
+    required this.productId,
+    required this.name,
+    required this.expected,
+    required this.actual,
+    required this.price,
+    this.cost,
+    this.byWeight = false,
+  });
+
+  factory CountItem.fromJson(Map<String, dynamic> j) => CountItem(
+    productId: j['id'] as int,
+    name: j['name'] as String,
+    expected: (j['expected'] as num?)?.toDouble(),
+    actual: (j['actual'] as num).toDouble(),
+    price: j['price'] as int,
+    cost: j['cost'] as int?,
+    byWeight: j['byWeight'] as bool,
+  );
+
+  final int productId;
+  final String name;
+
+  /// What the program said was there; null when the quantity was not tracked.
+  final double? expected;
+  final double actual;
+  final int price;
+  final int? cost;
+  final bool byWeight;
+
+  /// Negative when goods are missing.
+  double get difference => expected == null ? 0 : actual - expected!;
+  bool get missing => difference < -0.0005;
+  bool get extra => difference > 0.0005;
+  int get value => (difference * price).round();
+  int get costValue => (difference * (cost ?? 0)).round();
+
+  Map<String, dynamic> toJson() => {
+    'id': productId,
+    'name': name,
+    'expected': expected,
+    'actual': actual,
+    'price': price,
+    'cost': cost,
+    'byWeight': byWeight,
+  };
+}
+
+class StockCount {
+  const StockCount(this.at, this.items);
+  final DateTime at;
+  final List<CountItem> items;
+
+  List<CountItem> get missing => [
+    for (final i in items)
+      if (i.missing) i,
+  ];
+  List<CountItem> get extra => [
+    for (final i in items)
+      if (i.extra) i,
+  ];
+
+  /// Selling value of what is missing, as a positive number.
+  int get lostValue => -missing.fold(0, (s, i) => s + i.value);
+  int get lostCost => -missing.fold(0, (s, i) => s + i.costValue);
+  int get extraValue => extra.fold(0, (s, i) => s + i.value);
+}
+
+String dateText(DateTime? d) => d == null ? '—' : '${d.day}/${d.month}/${d.year}';
+
+String clockText(DateTime t, {bool seconds = false}) {
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${two(t.hour)}:${two(t.minute)}${seconds ? ':${two(t.second)}' : ''}';
 }

@@ -8,8 +8,14 @@ import 'package:window_manager/window_manager.dart';
 
 import 'app.dart';
 import 'data/db.dart';
+import 'core/license.dart';
+import 'devices/machine.dart';
+import 'devices/printer.dart';
+import 'devices/sounds.dart';
+import 'state/activation.dart';
 import 'state/pos.dart';
 import 'update/updater.dart';
+import 'core/i18n.dart';
 
 /// `flutter run --dart-define=WINDOWED=true` keeps a normal window while developing.
 const windowed = bool.fromEnvironment('WINDOWED');
@@ -20,12 +26,18 @@ Future<void> main() async {
 
   final dir = await getApplicationSupportDirectory();
   await Directory(dir.path).create(recursive: true);
-  final pos = Pos(Db.open(p.join(dir.path, 'pos.db')));
+  final documents = await getApplicationDocumentsDirectory();
+  final pos = Pos(
+    Db.open(p.join(dir.path, 'pos.db')),
+    printer: Printer.system(),
+    sounds: await SystemSounds.create(dir.path),
+    backupFolder: Directory(p.join(documents.path, 'SupermarketPOS-Backups')),
+  );
 
-  const options = WindowOptions(
+  final options = WindowOptions(
     size: PosApp.design,
     center: true,
-    title: 'نقطة البيع',
+    title: tr('نقطة البيع', 'Caisse'),
     titleBarStyle: windowed ? TitleBarStyle.normal : TitleBarStyle.hidden,
   );
   windowManager.waitUntilReadyToShow(options, () async {
@@ -53,5 +65,21 @@ Future<void> main() async {
     unawaited(updater.start());
   }
 
-  runApp(PosApp(pos, updater: updater));
+  // Windows releases ask the licence server; each computer needs the owner's approval.
+  final activation = Platform.isWindows && buildNumber > 0
+      ? (Activation(
+          pos,
+          machine: machineCode(machineParts()),
+          client: HttpLicenceClient(licenseServer),
+          version: '1.0.$buildNumber',
+          computer: Platform.localHostname,
+        )..start())
+      : null;
+
+  pos.log('app', tr('تشغيل البرنامج', 'Démarrage du programme'));
+  runApp(PosApp(pos, updater: updater, activation: activation));
+
+  // One copy a day: soon after starting, and again past midnight if left on.
+  Timer(const Duration(seconds: 5), pos.backup);
+  Timer.periodic(const Duration(minutes: 30), (_) => pos.backup());
 }

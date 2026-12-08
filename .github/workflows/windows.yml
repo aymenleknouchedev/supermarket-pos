@@ -44,6 +44,19 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
       - run: flutter pub get
+      # A printer that writes to a file stands in for the receipt printer.
+      # A failure here is shown but does not hold back the release.
+      - name: Check printing and sounds on Windows
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $file = "$env:RUNNER_TEMP\pos-print.bin"
+          Add-PrinterPort -Name $file
+          Add-PrinterDriver -Name "Generic / Text Only"
+          Add-Printer -Name "POS Test" -DriverName "Generic / Text Only" -PortName $file
+          $env:POS_TEST_PRINTER = "POS Test"
+          $env:POS_TEST_FILE = $file
+          flutter test test\windows_test.dart
       # The run number is the build number: it only grows, so tills know what is newer.
       - run: >
           flutter build windows --release

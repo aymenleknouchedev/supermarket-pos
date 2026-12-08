@@ -6,13 +6,14 @@ import '../core/theme.dart';
 import '../state/pos.dart';
 import '../ui/widgets.dart';
 import 'updater.dart';
+import '../core/i18n.dart';
 
 /// Time the total of the last sale stays visible before an update covers it.
 const changeTime = Duration(seconds: 45);
 
 /// An update never interrupts a customer: it waits for an empty bill.
 bool updateBlocks(Pos pos, Updater? updater) {
-  if (updater == null || !updater.mustUpdate || pos.cart.isNotEmpty) return false;
+  if (updater == null || !updater.mustUpdate || pos.hasOpenBills) return false;
   final paid = pos.paid;
   return paid == null || pos.now().difference(paid.at) >= changeTime;
 }
@@ -72,23 +73,26 @@ class _UpdateGateState extends State<UpdateGate> {
                   const Icon(Icons.system_update_alt, size: 84, color: C.brand),
                   const SizedBox(height: 10),
                   Text(
-                    'يوجد تحديث جديد',
+                    tr('يوجد تحديث جديد', 'Nouvelle mise à jour'),
                     textAlign: TextAlign.center,
                     style: ts(32, w: FontWeight.w800),
                   ),
                   Text(
-                    'يجب تثبيته للمتابعة. تم تنزيله، ولا يحتاج إنترنت الآن.\nسلعك ومبيعاتك تبقى كما هي.',
+                    tr(
+                      'يجب تثبيته للمتابعة. تم تنزيله، ولا يحتاج إنترنت الآن.\nسلعك ومبيعاتك تبقى كما هي.',
+                      'Elle doit être installée pour continuer. Elle est téléchargée, Internet n’est plus nécessaire.\nVos produits et vos ventes restent intacts.',
+                    ),
                     textAlign: TextAlign.center,
                     style: ts(18, w: FontWeight.w500, color: C.muted, height: 1.8),
                   ),
                   Text(
-                    'الإصدار 1.0.${u.ready}',
+                    tr('الإصدار 1.0.${u.ready}', 'Version 1.0.${u.ready}'),
                     textAlign: TextAlign.center,
                     style: ts(15, color: C.muted),
                   ),
                   const SizedBox(height: 22),
                   Btn(
-                    label: installing ? 'جاري التثبيت…' : 'تحديث الآن',
+                    label: installing ? tr('جاري التثبيت…', 'Installation…') : tr('تحديث الآن', 'Mettre à jour'),
                     height: 90,
                     size: 28,
                     color: C.accent,
@@ -99,12 +103,16 @@ class _UpdateGateState extends State<UpdateGate> {
                   if (u.canSkip && !installing) ...[
                     const SizedBox(height: 14),
                     Text(
-                      'تعذّر التثبيت أكثر من مرة.',
+                      tr('تعذّر التثبيت أكثر من مرة.', 'L’installation a échoué plusieurs fois.'),
                       textAlign: TextAlign.center,
                       style: ts(15, color: C.red),
                     ),
                     const SizedBox(height: 8),
-                    Btn(label: 'متابعة البيع مؤقتاً', height: 66, onTap: u.skip),
+                    Btn(
+                      label: tr('متابعة البيع مؤقتاً', 'Continuer la vente pour l’instant'),
+                      height: 66,
+                      onTap: u.skip,
+                    ),
                   ],
                 ],
               ),
