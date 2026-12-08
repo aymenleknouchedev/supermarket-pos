@@ -37,7 +37,7 @@ Future<void> main() async {
   final options = WindowOptions(
     size: PosApp.design,
     center: true,
-    title: tr('نقطة البيع', 'Caisse'),
+    title: 'IZI Market',
     titleBarStyle: windowed ? TitleBarStyle.normal : TitleBarStyle.hidden,
   );
   windowManager.waitUntilReadyToShow(options, () async {

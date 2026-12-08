@@ -57,7 +57,7 @@ class _PosAppState extends State<PosApp> {
 
   @override
   Widget build(BuildContext context) => MaterialApp(
-    title: tr('نقطة البيع', 'Caisse'),
+    title: 'IZI Market',
     debugShowCheckedModeBanner: false,
     locale: Locale(lang),
     supportedLocales: const [Locale('ar'), Locale('fr')],

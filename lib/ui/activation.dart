@@ -80,7 +80,14 @@ class ActivationScreen extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Icon(icon, size: 72, color: color),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Image.asset('assets/brand/izi_icon.png', width: 84, height: 84),
+            const SizedBox(width: 14),
+            Icon(icon, size: 56, color: color),
+          ],
+        ),
         const SizedBox(height: 8),
         Text(
           tr('تفعيل البرنامج', 'Activation du programme'),

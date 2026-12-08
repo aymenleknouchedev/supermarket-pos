@@ -405,6 +405,20 @@ Future<void> showMore(BuildContext context, Pos pos, Updater? updater) => showMo
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
+                      const SizedBox(height: 6),
+                      Image.asset('assets/brand/izi_icon.png', width: 120, height: 120),
+                      const SizedBox(height: 6),
+                      Text(
+                        'IZI Market',
+                        textAlign: TextAlign.center,
+                        style: ts(22, w: FontWeight.w800),
+                      ),
+                      if (buildNumber > 0)
+                        Text(
+                          '1.0.$buildNumber',
+                          textAlign: TextAlign.center,
+                          style: ts(15, color: C.muted),
+                        ),
                       const Spacer(),
                       if (updater != null) ...[UpdateRow(updater), const SizedBox(height: 10)],
                       Btn(
