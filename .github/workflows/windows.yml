@@ -37,6 +37,9 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+    # A step's own env is not seen by its `if`, so the token is set for the job.
+    env:
+      ADMIN_UPLOAD_TOKEN: ${{ secrets.ADMIN_UPLOAD_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -93,3 +96,16 @@ jobs:
           --title "1.0.${{ github.run_number }}"
           --target ${{ github.sha }}
           --generate-notes --latest
+      # The licence admin keeps the latest installer for its download button and sellers' link.
+      - name: Send the installer to the licence admin
+        if: env.ADMIN_UPLOAD_TOKEN != ''
+        shell: pwsh
+        run: |
+          $sha = (Get-FileHash dist\supermarket-pos-setup.exe -Algorithm SHA256).Hash.ToLower()
+          curl.exe --fail-with-body -sS --retry 3 --max-time 600 `
+            -H "Authorization: Bearer $env:ADMIN_UPLOAD_TOKEN" -H "Accept: application/json" `
+            -F "product=supermarket-pos" -F "version=1.0.${{ github.run_number }}" `
+            -F "name=IZI-Market-setup-1.0.${{ github.run_number }}.exe" -F "sha256=$sha" `
+            -F "file=@dist/supermarket-pos-setup.exe" `
+            https://licenses.leknoucheaymen.com/api/v1/builds
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
